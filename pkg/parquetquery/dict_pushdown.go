@@ -55,6 +55,12 @@ type dictPageReader struct {
 	slot      int     // next slot, present or null
 	index     int     // next entry of indexes
 	value     pq.Value
+
+	// Dictionary skip, see dict_skip.go.
+	mode   DictSkipMode
+	skipOK bool          // the kernel can serve this chunk: few enough entries match
+	retry  dictSkipRetry // when to next try a skip
+	kernel dictSkipKernel
 }
 
 // matchDictionary evaluates filter against every entry of dict and reports whether
@@ -74,6 +80,10 @@ func (r *dictPageReader) matchDictionary(dict pq.Dictionary, cc pq.ColumnChunk, 
 
 	if maxDef, ok := fileMaxDefinitionLevel(cc); ok {
 		r.matches, r.matchNull, r.maxDef = matches, matchNull, maxDef
+		if r.mode != DictSkipOff {
+			r.kernel.maxDef, r.kernel.matchNull = maxDef, matchNull
+			r.skipOK = r.kernel.setHits(matches)
+		}
 	}
 	return anyMatch
 }
@@ -82,6 +92,7 @@ func (r *dictPageReader) matchDictionary(dict pq.Dictionary, cc pq.ColumnChunk, 
 // once matchDictionary has run for it.
 func (r *dictPageReader) reset() {
 	r.matches = nil
+	r.skipOK = false
 }
 
 // fileMaxDefinitionLevel returns cc's max definition level from the file's own column.
@@ -116,6 +127,39 @@ func (r *dictPageReader) setPage(pg pq.Page) {
 	r.indexes = data.Int32()
 	r.defLevels = pg.DefinitionLevels()
 	r.repLevels = pg.RepetitionLevels()
+
+	if r.skipOK {
+		slots := len(r.indexes)
+		if r.defLevels != nil {
+			slots = len(r.defLevels)
+		}
+		r.kernel.def, r.kernel.rep, r.kernel.indexes, r.kernel.slots = r.defLevels, r.repLevels, r.indexes, slots
+		r.retry.reset()
+	}
+}
+
+// skipMisses advances the reader and the iterator's position over blocks of slots that hold no
+// match, which nextMatchedValue would otherwise visit one by one.
+func (c *SyncIterator) skipMisses(seeking bool) {
+	r := &c.dictPageReader
+	st := dictSkipState{slot: r.slot, index: r.index, rn: c.curr}
+	var seek *RowNumber
+	if seeking {
+		seek = &c.seekTo
+	}
+	r.kernel.maxDefLevel = c.maxDefinitionLevel
+	r.kernel.skip(r.mode, &st, seek, c.seekDefinitionLevel)
+
+	// After a hit or a block it can't take, the per-slot loop is the cheaper way through
+	// the next few slots; see dictSkipRetry.
+	r.retry.update(r.slot, st.slot)
+	if st.slot == r.slot {
+		return
+	}
+	c.curr = st.rn
+	c.currPageN += st.slot - r.slot
+	c.stats.InspectedValues += st.inspected
+	r.slot, r.index = st.slot, st.index
 }
 
 // nextMatchedValue is next's loop for a pushed-down page: it advances c.curr over every
@@ -134,6 +178,13 @@ func (c *SyncIterator) nextMatchedValue(seeking bool) (v *pq.Value, ok bool) {
 	}
 
 	for r.slot < slots {
+		if r.skipOK && r.slot >= r.retry.at {
+			c.skipMisses(seeking)
+			if r.slot >= slots {
+				break
+			}
+		}
+
 		rep, def := 0, int(r.maxDef)
 		if r.repLevels != nil {
 			rep = int(r.repLevels[r.slot])

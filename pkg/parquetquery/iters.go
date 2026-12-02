@@ -439,6 +439,22 @@ func SyncIteratorOptMaxDefinitionLevel(maxDefinitionLevel int) SyncIteratorOpt {
 	}
 }
 
+// SyncIteratorOptDictSkip selects how dictionary-encoded pages skip runs of non-matching
+// values, see dict_skip.go. The default, DictSkipOff, is the per-slot loop.
+func SyncIteratorOptDictSkip(mode DictSkipMode) SyncIteratorOpt {
+	return func(i *SyncIterator) {
+		i.dictPageReader.mode = mode
+	}
+}
+
+// SyncIteratorOptIntRead selects how a range-filtered int64 column is read, see
+// int_pushdown.go. The default, IntReadOff, is the generic path.
+func SyncIteratorOptIntRead(mode IntReadMode) SyncIteratorOpt {
+	return func(i *SyncIterator) {
+		i.intPageReader.mode = mode
+	}
+}
+
 // Sampler thins values during iteration. It is intentionally narrower than
 // traceql.Sampler so this package takes no dependency on traceql.
 type Sampler interface {
@@ -495,6 +511,7 @@ type SyncIterator struct {
 	maxDefinitionLevel int
 
 	dictPageReader dictPageReader // dictionary pushdown, see dict_pushdown.go
+	intPageReader  intPageReader  // typed int64 reads, see int_pushdown.go
 
 	interner   *intern.Interner
 	makeResult func(t RowNumber, v *pq.Value) *IteratorResult
@@ -535,6 +552,8 @@ func NewSyncIterator(ctx context.Context, rgs []pq.RowGroup, column int, opts ..
 		maxDefinitionLevel: MaxDefinitionLevel, // default value
 	}
 
+	i.dictPageReader.mode = defaultDictSkipMode
+
 	// Apply options
 	for _, opt := range opts {
 		opt(i)
@@ -561,6 +580,10 @@ func NewSyncIterator(ctx context.Context, rgs []pq.RowGroup, column int, opts ..
 			}
 			i.interner = nil
 		}
+	}
+
+	if len(rgs) > 0 {
+		i.intPageReader.configure(i.filter, rgs[0].ColumnChunks()[column].Type().Kind())
 	}
 
 	if i.selectAs != "" {
@@ -826,8 +849,15 @@ func (c *SyncIterator) seekWithinPage(to RowNumber, definitionLevel int) {
 		syncIteratorPoolPut(c.currBuf)
 		c.currBuf = nil
 	}
+	c.setPageReaders(pg)
+}
+
+// setPageReaders points the pushdown readers at pg. If neither takes it, values are read
+// through the generic reader.
+func (c *SyncIterator) setPageReaders(pg pq.Page) {
 	c.dictPageReader.setPage(pg)
-	if c.dictPageReader.active {
+	c.intPageReader.setPage(pg, c.dictPageReader.active)
+	if c.dictPageReader.active || c.intPageReader.active {
 		c.currValues = nil
 	} else {
 		c.currValues = pg.Values()
@@ -886,6 +916,15 @@ func (c *SyncIterator) next(seekTo *RowNumber, definitionLevel int) (RowNumber, 
 
 		if c.dictPageReader.active {
 			v, ok := c.nextMatchedValue(seeking)
+			if !ok {
+				c.setPage(nil) // page exhausted
+				continue
+			}
+			return c.curr, v, nil
+		}
+
+		if c.intPageReader.active {
+			v, ok := c.nextMatchedInt(seeking)
 			if !ok {
 				c.setPage(nil) // page exhausted
 				continue
@@ -978,6 +1017,7 @@ func (c *SyncIterator) setPage(pg pq.Page) {
 	// Reset value buffers
 	c.currValues = nil
 	c.dictPageReader.setPage(nil)
+	c.intPageReader.setPage(nil, false)
 	c.currPageMax = EmptyRowNumber()
 	c.currPageMin = EmptyRowNumber()
 	c.currBufN = 0
@@ -997,10 +1037,7 @@ func (c *SyncIterator) setPage(pg pq.Page) {
 		c.currPage = pg
 		c.currPageMin = c.curr
 		c.currPageMax = rn
-		c.dictPageReader.setPage(pg)
-		if !c.dictPageReader.active {
-			c.currValues = pg.Values()
-		}
+		c.setPageReaders(pg)
 
 		if c.sampler != nil {
 			c.sampler.Expect(uint64(pg.NumValues()))

@@ -50,7 +50,7 @@ type dictHit struct {
 	null  bool
 }
 
-func collectHits(t *testing.T, it Iterator, seekStep int32) []dictHit {
+func collectHits(t testing.TB, it Iterator, seekStep int32) []dictHit {
 	t.Helper()
 	var hits []dictHit
 	var to RowNumber

@@ -42,6 +42,7 @@ func predicateNullValue() pq.Value { return pq.Value{} }
 //     bounds pass KeepRange.
 func (c *SyncIterator) keepColumnChunk(cc *ColumnChunkHelper) (keep bool) {
 	c.dictPageReader.reset()
+	c.intPageReader.setChunk(cc.ColumnChunk)
 	if c.filter == nil {
 		return true // no predicate: keep everything
 	}
